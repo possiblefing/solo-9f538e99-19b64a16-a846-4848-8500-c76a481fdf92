@@ -13,14 +13,36 @@ Design rules
   commit time, in a deterministic order, and the quota/conflict checks are
   recomputed against the state at commit time. This lets a small handover
   finish while another, large directory is still being accounted.
+
+File revision replacement
+-------------------------
+``Store.replace_revision`` uploads a new version of one regular file selected
+by a project-relative path. Semantics:
+
+* Every hard link inside the *selected project* that points at the original
+  inode is repointed at the new version, so those links keep sharing one new
+  inode; links owned by other projects keep pointing at the original inode and
+  therefore keep the original content.
+* The long phases (upload materialisation, inode-link scan) hold no project
+  lock, so small handovers of the same project can commit meanwhile.
+* At commit time the update scope is recomputed from the *actual ownership* of
+  the original inode and the selected path is re-validated: if it no longer
+  points at the original inode (or vanished/turned non-regular) the revision
+  is rejected. Quota is checked against the post-revision de-duplicated usage.
+* A service-wide revision lock serialises revision commits (one replacement at
+  a time), while handovers still take only project locks and can interleave.
+* Any failure mid-replacement restores every hard link this revision changed;
+  unchanged links are never touched.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import shutil
 import stat
 import threading
+import uuid
 from collections import deque
 from contextlib import ExitStack
 from dataclasses import dataclass
@@ -108,6 +130,68 @@ def _is_real_dir(path: str) -> bool:
     return stat.S_ISDIR(st.st_mode)
 
 
+def safe_relative_path(rel: str) -> str:
+    """Validate a project-relative path to a regular file.
+
+    Rejects empty input, absolute paths, NUL bytes, ``..`` traversal and any
+    component that is ``.``/``..``. The returned value is the normalised
+    relative path (always with POSIX-style separators); callers still join it
+    onto a trusted project root, so escape is impossible even on platforms
+    where the separator differs.
+    """
+    if not rel or not isinstance(rel, str):
+        raise HandoverError("invalid_path", "相对路径不能为空")
+    if "\x00" in rel:
+        raise HandoverError("invalid_path", "路径含非法空字节")
+    if os.path.isabs(rel):
+        raise HandoverError("invalid_path", f"必须是项目内相对路径，不接受绝对路径: {rel!r}")
+    normalised = os.path.normpath(rel).replace(os.sep, "/")
+    parts = [p for p in normalised.split("/") if p != ""]
+    if not parts or any(p in (".", "..") for p in parts):
+        raise HandoverError("invalid_path", f"非法相对路径: {rel!r}")
+    return "/".join(parts)
+
+
+def find_inode_links(project_root: str, target_key: tuple) -> list[str]:
+    """Return absolute paths of every regular-file link in the project tree
+    whose ``(st_dev, st_ino)`` equals ``target_key``.
+
+    The walk holds no locks: it is a point-in-time observation. Symlinks are
+    skipped, matching the billing rules. The result is re-validated under the
+    project lock at commit time.
+    """
+    matches: list[str] = []
+    for dev, ino, _size, path in _walk_regular_files(project_root):
+        if (dev, ino) == target_key:
+            matches.append(path)
+    matches.sort()
+    return matches
+
+
+def materialise_upload(stream, dest_path: str) -> int:
+    """Stream an upload to ``dest_path`` on the artifact volume.
+
+    Writing directly onto the volume (via a sibling temp file) guarantees the
+    later ``rename(2)`` into the project tree is same-filesystem and atomic.
+    Returns the number of bytes written.
+    """
+    os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+    total = 0
+    read = getattr(stream, "read", None)
+    if read is None:
+        raise HandoverError("invalid_upload", "上传内容不可读")
+    with open(dest_path, "wb") as fh:
+        while True:
+            chunk = read(1024 * 1024)
+            if not chunk:
+                break
+            if not isinstance(chunk, (bytes, bytearray)):
+                raise HandoverError("invalid_upload", "上传内容必须是字节流")
+            fh.write(chunk)
+            total += len(chunk)
+    return total
+
+
 class Store:
     """Facade over the artifact volume."""
 
@@ -115,18 +199,27 @@ class Store:
         self.root = os.path.abspath(root)
         self.projects_root = os.path.join(self.root, "projects")
         self.quota_file = quota_file or os.path.join(self.root, "config", "quotas.json")
+        self.uploads_dir = os.path.join(self.root, "tmp", "uploads")
         self._project_locks: dict[str, threading.Lock] = {}
         self._locks_guard = threading.Lock()
         # Serialises the short commit sections; never held during accounting.
         self._commit_lock = threading.Lock()
+        # One file revision replacement at a time, service-wide. Handover
+        # commits only take project locks, so they can still interleave with
+        # the (lock-free) upload/scan phases of a revision.
+        self._revision_lock = threading.Lock()
         self._events: deque = deque(maxlen=100)
         self._events_lock = threading.Lock()
         # Test/extension hooks:
         #   accounting_callback: invoked once before the walk starts;
         #   per_file_callback:   invoked with each file path *during* the walk,
-        #                        e.g. to simulate concurrent tree mutations.
+        #                        e.g. to simulate concurrent tree mutations;
+        #   revision_hook:       invoked with ("uploaded"|"scanned"|"locked",
+        #                        payload) at the corresponding phase of a
+        #                        revision, to drive interleaving tests.
         self.accounting_callback: Optional[Callable[[str], None]] = None
         self.per_file_callback: Optional[Callable[[str], None]] = None
+        self.revision_hook: Optional[Callable[[str, dict], None]] = None
         self.quotas = self._load_quotas()
 
     # ------------------------------------------------------------------ setup
@@ -180,6 +273,22 @@ class Store:
                             "unique_inodes": sub.unique_inodes,
                         }
                     )
+            files = []
+            for dev, ino, size, fpath in _walk_regular_files(path):
+                try:
+                    nlink = os.lstat(fpath).st_nlink
+                except FileNotFoundError:
+                    nlink = 0
+                files.append(
+                    {
+                        "path": os.path.relpath(fpath, path).replace(os.sep, "/"),
+                        "size_bytes": size,
+                        "nlink": nlink,
+                        "inode": ino,
+                        "dev": dev,
+                    }
+                )
+            files.sort(key=lambda item: item["path"])
         return {
             "name": project,
             "quota_bytes": self.quotas.get(project),
@@ -192,6 +301,7 @@ class Store:
             "unique_inodes": account.unique_inodes,
             "file_entries": account.file_entries,
             "directories": dirs,
+            "files": files,
         }
 
     def overview(self) -> list[dict]:
@@ -397,3 +507,297 @@ class Store:
             }
         )
         return result
+
+    # ---------------------------------------------------- revision replacement
+    def _record_revision(self, status: str, **fields) -> None:
+        event = {"type": "revision", "status": status}
+        event.update(fields)
+        self._record(event)
+
+    def replace_revision(self, project: str, rel_path: str, stream) -> dict:
+        """Replace one regular file with an uploaded new revision.
+
+        Every hard link *inside this project* that points at the original
+        inode is repointed at the uploaded version and ends up sharing the
+        single new inode; links in other projects keep the original inode and
+        content. The update scope is recomputed at commit time from actual
+        inode ownership. Failures roll back every link this call changed.
+        """
+        safe_component(project)
+        rel = safe_relative_path(rel_path)
+        proj_root = self._project_path(project)
+        target = os.path.join(proj_root, *rel.split("/"))
+
+        upload_path: Optional[str] = None
+        journal_dir: Optional[str] = None
+
+        try:
+            # Phase 0: validate the selection. No project lock is held yet.
+            try:
+                sel_st = os.lstat(target)
+            except FileNotFoundError:
+                raise HandoverError(
+                    "file_not_found", f"项目内不存在该文件: {rel}"
+                )
+            if not stat.S_ISREG(sel_st.st_mode):
+                raise HandoverError(
+                    "not_regular_file", f"所选路径不是常规文件: {rel}"
+                )
+
+            original_key = (sel_st.st_dev, sel_st.st_ino)
+            original_size = sel_st.st_size
+
+            # Phase 1: materialise the upload on the same volume. The long
+            # byte transfer holds no lock, so handovers (including small
+            # directories of this same project) can commit meanwhile.
+            os.makedirs(self.uploads_dir, exist_ok=True)
+            upload_path = os.path.join(self.uploads_dir, f"{uuid.uuid4().hex}.part")
+            new_size = materialise_upload(stream, upload_path)
+            up_st = os.stat(upload_path)
+            if up_st.st_dev != original_key[0]:
+                raise HandoverError(
+                    "cross_device",
+                    "上传暂存文件与项目不在同一文件系统，无法原子换版",
+                )
+            if self.revision_hook is not None:
+                self.revision_hook("uploaded", {"project": project, "path": rel})
+
+            # Phase 2: unlocked point-in-time scan of the project links that
+            # currently share the original inode.
+            scanned_links = find_inode_links(proj_root, original_key)
+            if target not in scanned_links:
+                raise HandoverError(
+                    "target_changed",
+                    "所选路径在扫描期间已不再指向原文件，本次换版退回",
+                    {"path": rel},
+                )
+            if self.revision_hook is not None:
+                self.revision_hook(
+                    "scanned", {"project": project, "links": list(scanned_links)}
+                )
+
+            # Phase 3: serialised commit section. One revision at a time,
+            # service-wide; handovers still interleave via project locks.
+            with self._revision_lock:
+                with self._project_lock(project):
+                    if self.revision_hook is not None:
+                        self.revision_hook(
+                            "locked", {"project": project, "path": rel}
+                        )
+
+                    # 3a: the selected path must still point at the original.
+                    try:
+                        st2 = os.lstat(target)
+                    except FileNotFoundError:
+                        raise HandoverError(
+                            "target_changed",
+                            "所选路径在提交前已消失，本次换版退回",
+                            {"path": rel},
+                        )
+                    if not stat.S_ISREG(st2.st_mode) or (
+                        st2.st_dev,
+                        st2.st_ino,
+                    ) != original_key:
+                        raise HandoverError(
+                            "target_changed",
+                            "所选路径已不再指向原文件，本次换版退回",
+                            {"path": rel},
+                        )
+
+                    # 3b: recompute the update scope from actual ownership at
+                    # commit time. A handover that landed during the unlocked
+                    # phases may have moved links in or out of the project; as
+                    # long as the selected path still targets the original
+                    # inode, the revision proceeds with the current scope.
+                    links = find_inode_links(proj_root, original_key)
+                    if target not in links:
+                        raise HandoverError(
+                            "target_changed",
+                            "提交时所选路径已不再指向原文件，本次换版退回",
+                            {"path": rel},
+                        )
+                    scope_changed = links != scanned_links
+
+                    # 3c: quota against the post-revision de-duplicated usage.
+                    # The original inode is billed once today and leaves the
+                    # project's inode set; the freshly uploaded inode (nlink 1,
+                    # no other project reference) joins it.
+                    before = account_tree(proj_root)
+                    usage_before = before.usage_bytes
+                    projected_usage = usage_before - original_size + new_size
+                    delta_bytes = new_size - original_size
+                    quota = self.quotas.get(project)
+                    if quota is not None and projected_usage > quota:
+                        raise HandoverError(
+                            "quota_exceeded",
+                            (
+                                f"换版后 {project} 用量 {projected_usage} 字节 "
+                                f"超过配额 {quota} 字节，本次换版退回"
+                            ),
+                            {
+                                "quota_bytes": quota,
+                                "current_usage_bytes": usage_before,
+                                "projected_usage_bytes": projected_usage,
+                                "delta_bytes": delta_bytes,
+                            },
+                        )
+
+                    # 3d: repoint every link, with a hardlink rollback
+                    # journal. Each backup is itself a hard link to the
+                    # original inode, so the inode stays alive even while the
+                    # project entries are being swapped.
+                    journal_dir = os.path.join(
+                        self.uploads_dir, f"rev-{uuid.uuid4().hex}"
+                    )
+                    os.makedirs(journal_dir)
+                    changed: list[tuple[int, str]] = []
+
+                    def _rollback() -> int:
+                        restored = 0
+                        for idx, link_path in changed:
+                            backup = os.path.join(
+                                journal_dir, f"link-{idx}"
+                            )
+                            tmp = (
+                                f"{link_path}.revrestore-"
+                                f"{uuid.uuid4().hex[:8]}"
+                            )
+                            os.link(backup, tmp)
+                            os.replace(tmp, link_path)
+                            restored += 1
+                        return restored
+
+                    try:
+                        for idx, link_path in enumerate(links):
+                            backup = os.path.join(journal_dir, f"link-{idx}")
+                            os.link(link_path, backup)
+                            if self.revision_hook is not None:
+                                self.revision_hook(
+                                    "replace",
+                                    {"index": idx, "path": link_path},
+                                )
+                            if idx == 0:
+                                # Atomic swap; the upload inode takes over the
+                                # first directory entry.
+                                os.replace(upload_path, link_path)
+                            else:
+                                tmp = (
+                                    f"{link_path}.revtmp-"
+                                    f"{uuid.uuid4().hex[:8]}"
+                                )
+                                os.link(links[0], tmp)
+                                os.replace(tmp, link_path)
+                            changed.append((idx, link_path))
+                    except Exception as exc:  # noqa: BLE001
+                        try:
+                            restored = _rollback()
+                            rolled_back = True
+                        except OSError:
+                            restored = len(changed)
+                            rolled_back = False
+                        raise HandoverError(
+                            "revision_failed",
+                            (
+                                "换版中途失败，本次改动的硬链接已还原"
+                                if rolled_back
+                                else "换版中途失败且回滚未完成，需要人工介入"
+                            ),
+                            {
+                                "rolled_back": rolled_back,
+                                "restored_links": restored,
+                                "changed_links": len(changed),
+                            },
+                        ) from exc
+
+                    # 3e: verify the committed reality before declaring ok.
+                    new_key = (os.lstat(links[0]).st_dev,
+                               os.lstat(links[0]).st_ino)
+                    for link_path in links:
+                        vst = os.lstat(link_path)
+                        if not stat.S_ISREG(vst.st_mode) or (
+                            vst.st_dev,
+                            vst.st_ino,
+                        ) != new_key:
+                            try:
+                                _rollback()
+                                rolled_back = True
+                            except OSError:
+                                rolled_back = False
+                            raise HandoverError(
+                                "revision_failed",
+                                "换版后链接状态与预期不一致，已还原"
+                                if rolled_back
+                                else "换版后链接状态异常且回滚失败，需要人工介入",
+                                {"rolled_back": rolled_back, "path": link_path},
+                            )
+
+                    after = account_tree(proj_root)
+                    if after.usage_bytes != projected_usage:
+                        try:
+                            _rollback()
+                            rolled_back = True
+                        except OSError:
+                            rolled_back = False
+                        raise HandoverError(
+                            "revision_failed",
+                            "换版后去重用量与核算不一致，已还原"
+                            if rolled_back
+                            else "换版后用量异常且回滚失败，需要人工介入",
+                            {
+                                "rolled_back": rolled_back,
+                                "expected_bytes": projected_usage,
+                                "actual_bytes": after.usage_bytes,
+                            },
+                        )
+
+                    updated_paths = [
+                        os.path.relpath(p, proj_root).replace(os.sep, "/")
+                        for p in links
+                    ]
+
+            result = {
+                "status": "ok",
+                "project": project,
+                "path": rel,
+                "updated_paths": updated_paths,
+                "updated_links": len(links),
+                "scope_changed_at_commit": scope_changed,
+                "old_inode": list(original_key),
+                "new_inode": list(new_key),
+                "old_size": original_size,
+                "new_size": new_size,
+                "delta_bytes": delta_bytes,
+                "usage_before": usage_before,
+                "usage_after": after.usage_bytes,
+                "projected_usage_bytes": projected_usage,
+                "quota_bytes": quota,
+            }
+            self._record_revision(
+                "success",
+                project=project,
+                path=rel,
+                updated_links=len(links),
+                updated_paths=updated_paths,
+                scope_changed=scope_changed,
+                delta_bytes=delta_bytes,
+                old_size=original_size,
+                new_size=new_size,
+            )
+            return result
+
+        except HandoverError as exc:
+            # Single failure-recording point for the whole revision call, so
+            # every rejection/rollback is visible exactly once on the console.
+            self._record_revision(
+                "failed", project=project, path=rel,
+                code=exc.code, message=exc.message,
+            )
+            raise
+        finally:
+            if upload_path is not None and os.path.lexists(upload_path):
+                try:
+                    os.unlink(upload_path)
+                except OSError:
+                    pass
+            if journal_dir is not None and os.path.isdir(journal_dir):
+                shutil.rmtree(journal_dir, ignore_errors=True)

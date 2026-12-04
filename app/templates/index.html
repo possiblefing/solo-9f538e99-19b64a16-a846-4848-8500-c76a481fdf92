@@ -3,10 +3,10 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>共享制品盘 · 目录移交台</title>
+<title>共享制品盘 · 移交台与文件换版</title>
 <style>
   :root { --bg:#f5f7fa; --card:#fff; --line:#e3e8ef; --ink:#1f2733; --muted:#6b7686;
-          --blue:#2563eb; --green:#15803d; --red:#b91c1c; --amber:#b45309; }
+          --blue:#2563eb; --green:#15803d; --red:#b91c1c; --amber:#b45309; --violet:#7c3aed; }
   * { box-sizing: border-box; }
   body { margin:0; font:14px/1.5 -apple-system,"Segoe UI",Roboto,"PingFang SC","Microsoft YaHei",sans-serif;
          background:var(--bg); color:var(--ink); }
@@ -23,53 +23,73 @@
   .kv { display:grid; grid-template-columns:1fr auto; gap:2px 12px; color:var(--muted); }
   .kv b { color:var(--ink); font-weight:600; }
   .dirs { margin-top:12px; border-top:1px solid var(--line); padding-top:10px; }
-  .dir { display:flex; justify-content:space-between; gap:8px; padding:6px 0;
+  .dir, .file { display:flex; justify-content:space-between; gap:8px; padding:6px 0;
          border-bottom:1px dashed var(--line); align-items:center; }
-  .dir:last-child { border-bottom:none; }
-  .dir .meta { color:var(--muted); font-size:12px; }
-  .dir button { white-space:nowrap; }
+  .dir:last-child, .file:last-child { border-bottom:none; }
+  .dir .meta, .file .meta { color:var(--muted); font-size:12px; word-break:break-all; }
+  .file .path { word-break:break-all; }
+  .dir button, .file button { white-space:nowrap; }
   button { border:1px solid var(--blue); background:var(--blue); color:#fff; border-radius:6px;
            padding:5px 10px; cursor:pointer; font-size:13px; }
   button.ghost { background:#fff; color:var(--blue); }
+  button.violet { border-color:var(--violet); background:var(--violet); }
+  button.ghost-violet { background:#fff; color:var(--violet); border-color:var(--violet); }
   button:disabled { opacity:.45; cursor:not-allowed; }
   form.handover { display:grid; grid-template-columns:1fr 1fr 1fr auto; gap:10px; align-items:end; }
+  form.revision { display:grid; grid-template-columns:1fr 2fr 1.4fr auto; gap:10px; align-items:end; }
   label { display:block; font-size:12px; color:var(--muted); margin-bottom:4px; }
   select, input { width:100%; padding:7px 8px; border:1px solid var(--line); border-radius:6px; font-size:13px; background:#fff; }
-  #result { margin-top:12px; padding:10px 12px; border-radius:8px; display:none; white-space:pre-wrap; font-size:13px; }
-  #result.ok { display:block; background:#ecfdf3; color:var(--green); border:1px solid #b7e4c7; }
-  #result.err { display:block; background:#fef2f2; color:var(--red); border:1px solid #fecaca; }
+  #handover-result, #revision-result { margin-top:12px; padding:10px 12px; border-radius:8px; display:none; white-space:pre-wrap; font-size:13px; }
+  #handover-result.ok, #revision-result.ok { display:block; background:#ecfdf3; color:var(--green); border:1px solid #b7e4c7; }
+  #handover-result.err, #revision-result.err { display:block; background:#fef2f2; color:var(--red); border:1px solid #fecaca; }
   table { width:100%; border-collapse:collapse; font-size:13px; }
-  th, td { text-align:left; padding:6px 8px; border-bottom:1px solid var(--line); }
+  th, td { text-align:left; padding:6px 8px; border-bottom:1px solid var(--line); vertical-align:top; }
   th { color:var(--muted); font-weight:600; }
-  .tag { padding:1px 8px; border-radius:99px; font-size:12px; }
+  .tag { padding:1px 8px; border-radius:99px; font-size:12px; white-space:nowrap; }
   .tag.ok { background:#dcfce7; color:var(--green); }
   .tag.fail { background:#fee2e2; color:var(--red); }
+  .tag.rev { background:#ede9fe; color:var(--violet); }
+  .tag.hand { background:#dbeafe; color:var(--blue); }
   .muted { color:var(--muted); }
   .row2 { margin-top:16px; }
+  .files-wrap { max-height:220px; overflow:auto; }
+  code { background:#f1f5f9; padding:0 4px; border-radius:4px; }
 </style>
 </head>
 <body>
 <header>
-  <h1>共享制品盘 · 目录移交台</h1>
-  <p>同一数据卷上的项目通过硬链接共用文件；每个项目对同一 inode 只计一次逻辑字节。</p>
+  <h1>共享制品盘 · 目录移交台与文件换版</h1>
+  <p>同一数据卷上的项目通过硬链接共用文件；每个项目对同一 inode 只计一次逻辑字节。换版只改本项目的硬链接归属，其他项目继续使用原文件。</p>
 </header>
 <main>
   <section class="card">
-    <form class="handover" id="form">
-      <div><label>来源项目</label><select id="source"></select></div>
-      <div><label>制品目录</label><select id="directory"></select></div>
-      <div><label>接手项目</label><select id="target"></select></div>
+    <h2>目录移交</h2>
+    <form class="handover" id="handover-form">
+      <div><label>来源项目</label><select id="h-source"></select></div>
+      <div><label>制品目录</label><select id="h-directory"></select></div>
+      <div><label>接手项目</label><select id="h-target"></select></div>
       <button type="submit">执行移交</button>
     </form>
-    <div id="result"></div>
+    <div id="handover-result"></div>
   </section>
 
-  <section class="grid" style="margin-top:16px" id="cards"></section>
+  <section class="card row2">
+    <h2>文件换版（上传新版，硬链接随版切换）</h2>
+    <form class="revision" id="revision-form">
+      <div><label>项目</label><select id="r-project"></select></div>
+      <div><label>项目内相对路径（常规文件）</label><select id="r-path"></select></div>
+      <div><label>新版文件</label><input type="file" id="r-file" required></div>
+      <button class="violet" type="submit">上传并换版</button>
+    </form>
+    <div id="revision-result"></div>
+  </section>
+
+  <section class="grid row2" id="cards"></section>
 
   <section class="card row2">
-    <h2>移交记录 <button class="ghost" id="refresh" type="button">刷新</button></h2>
+    <h2>操作记录 <button class="ghost" id="refresh" type="button">刷新</button></h2>
     <table>
-      <thead><tr><th>#</th><th>时间 (UTC)</th><th>来源 → 接手</th><th>目录</th><th>状态</th><th>说明 / 增量</th></tr></thead>
+      <thead><tr><th>#</th><th>时间 (UTC)</th><th>类型</th><th>对象</th><th>状态</th><th>说明 / 已更新路径</th></tr></thead>
       <tbody id="events"><tr><td colspan="6" class="muted">加载中…</td></tr></tbody>
     </table>
   </section>
@@ -99,7 +119,15 @@ function renderCards() {
         <div><div>${d.name}</div>
           <div class="meta">${fmt(d.usage_bytes)} · ${d.unique_inodes} inode · ${d.file_entries} 个文件条目</div>
         </div>
-        <button class="ghost" onclick="prefill('${p.name}','${d.name}')">选择移交</button>
+        <button class="ghost" onclick="prefillHandover('${p.name}','${d.name}')">选择移交</button>
+      </div>`).join("") || '<div class="muted">（无目录）</div>';
+    const files = (p.files || []).map((f) => `
+      <div class="file">
+        <div>
+          <div class="path"><code>${f.path}</code></div>
+          <div class="meta">${fmt(f.size_bytes)} · inode ${f.inode} · 硬链接 ${f.nlink}</div>
+        </div>
+        <button class="ghost-violet" onclick='prefillRevision(${JSON.stringify(p.name)}, ${JSON.stringify(f.path)})'>选择换版</button>
       </div>`).join("") || '<div class="muted">（空项目）</div>';
     return `
     <article class="card">
@@ -111,50 +139,88 @@ function renderCards() {
         <span>剩余</span><b>${p.available_bytes == null ? "—" : fmt(p.available_bytes)}</b>
         <span>去重 inode / 文件条目</span><b>${p.unique_inodes} / ${p.file_entries}</b>
       </div>
-      <div class="dirs">${dirs}</div>
+      <div class="dirs">
+        <div class="muted" style="margin-bottom:4px">目录</div>
+        ${dirs}
+        <div class="muted" style="margin:10px 0 4px">常规文件（点击选择换版）</div>
+        <div class="files-wrap">${files}</div>
+      </div>
     </article>`;
   }).join("");
 }
 
 function renderSelectors() {
   const names = projects.map((p) => p.name);
-  const curSrc = $("source").value;
-  $("source").innerHTML = names.map((n) => `<option>${n}</option>`).join("");
-  $("target").innerHTML = names.map((n) => `<option>${n}</option>`).join("");
-  if (names.includes(curSrc)) $("source").value = curSrc;
-  fillDirectories();
+  const curSrc = $("h-source").value;
+  const curProj = $("r-project").value;
+  $("h-source").innerHTML = names.map((n) => `<option>${n}</option>`).join("");
+  $("h-target").innerHTML = names.map((n) => `<option>${n}</option>`).join("");
+  $("r-project").innerHTML = names.map((n) => `<option>${n}</option>`).join("");
+  if (names.includes(curSrc)) $("h-source").value = curSrc;
+  if (names.includes(curProj)) $("r-project").value = curProj;
+  fillHandoverDirectories();
+  fillRevisionPaths();
 }
 
-function fillDirectories() {
-  const src = projects.find((p) => p.name === $("source").value);
-  $("directory").innerHTML = (src ? src.directories : [])
+function fillHandoverDirectories() {
+  const src = projects.find((p) => p.name === $("h-source").value);
+  $("h-directory").innerHTML = (src ? src.directories : [])
     .map((d) => `<option>${d.name}</option>`).join("");
-  // Default target to a different project.
-  const others = projects.map((p) => p.name).filter((n) => n !== $("source").value);
-  if (others.length && !others.includes($("target").value)) $("target").value = others[0];
+  const others = projects.map((p) => p.name).filter((n) => n !== $("h-source").value);
+  if (others.length && !others.includes($("h-target").value)) $("h-target").value = others[0];
 }
 
-window.prefill = (project, dir) => {
-  $("source").value = project;
-  fillDirectories();
-  $("directory").value = dir;
+function fillRevisionPaths() {
+  const proj = projects.find((p) => p.name === $("r-project").value);
+  const keep = $("r-path").value;
+  $("r-path").innerHTML = (proj ? proj.files : [])
+    .map((f) => `<option value="${f.path}">${f.path}（${fmt(f.size_bytes)} · 链接 ${f.nlink}）</option>`)
+    .join("");
+  if (keep && (proj ? proj.files : []).some((f) => f.path === keep)) $("r-path").value = keep;
+}
+
+window.prefillHandover = (project, dir) => {
+  $("h-source").value = project;
+  fillHandoverDirectories();
+  $("h-directory").value = dir;
   const others = projects.map((p) => p.name).filter((n) => n !== project);
-  if (others.length) $("target").value = others[0];
+  if (others.length) $("h-target").value = others[0];
 };
 
-$("source").addEventListener("change", fillDirectories);
+window.prefillRevision = (project, path) => {
+  $("r-project").value = project;
+  fillRevisionPaths();
+  $("r-path").value = path;
+};
+
+$("h-source").addEventListener("change", fillHandoverDirectories);
+$("r-project").addEventListener("change", fillRevisionPaths);
 
 async function loadEvents() {
   const res = await fetch("/api/events");
   const { events } = await res.json();
   const rows = [...events].reverse().map((e) => {
     const ok = e.status === "success";
-    const detail = ok
-      ? `增量 ${fmt(e.delta_bytes)}（共享免计 ${fmt(e.shared_bytes)}）`
-      : `${e.message || ""}`;
+    let object;
+    let typeTag;
+    let detail;
+    if (e.type === "revision") {
+      typeTag = '<span class="tag rev">换版</span>';
+      object = `${e.project}<br><span class="muted">${e.path || ""}</span>`;
+      detail = ok
+        ? `更新 ${e.updated_links} 个链接，增量 ${fmt(e.delta_bytes)}<br>` +
+          (e.updated_paths || []).map((p) => `<code>${p}</code>`).join(" ")
+        : `${e.message || ""}`;
+    } else {
+      typeTag = '<span class="tag hand">移交</span>';
+      object = `${e.from || ""} → ${e.to || ""}<br><span class="muted">${e.directory || ""}</span>`;
+      detail = ok
+        ? `增量 ${fmt(e.delta_bytes)}（共享免计 ${fmt(e.shared_bytes)}）`
+        : `${e.message || ""}`;
+    }
     return `<tr>
-      <td>${e.id}</td><td>${e.timestamp}</td>
-      <td>${e.from} → ${e.to}</td><td>${e.directory}</td>
+      <td>${e.id}</td><td>${e.timestamp}</td><td>${typeTag}</td>
+      <td>${object}</td>
       <td><span class="tag ${ok ? "ok" : "fail"}">${ok ? "成功" : "失败"}</span></td>
       <td>${detail}</td></tr>`;
   }).join("");
@@ -163,18 +229,18 @@ async function loadEvents() {
 
 $("refresh").addEventListener("click", () => { load(); });
 
-$("form").addEventListener("submit", async (ev) => {
+$("handover-form").addEventListener("submit", async (ev) => {
   ev.preventDefault();
-  const box = $("result");
+  const box = $("handover-result");
   box.className = "";
   box.textContent = "移交中…";
   const res = await fetch("/api/handover", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
-      source: $("source").value,
-      target: $("target").value,
-      directory: $("directory").value,
+      source: $("h-source").value,
+      target: $("h-target").value,
+      directory: $("h-directory").value,
     }),
   });
   const data = await res.json();
@@ -193,6 +259,43 @@ $("form").addEventListener("submit", async (ev) => {
       : "\n原目录已保留在来源项目";
     box.textContent = `移交失败（${data.code}）：${data.message}${extra}`;
   }
+  load();
+});
+
+$("revision-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const box = $("revision-result");
+  const fileInput = $("r-file");
+  if (!fileInput.files.length) {
+    box.className = "err";
+    box.textContent = "请先选择要上传的新版文件";
+    return;
+  }
+  box.className = "";
+  box.textContent = "上传并换版中…";
+  const form = new FormData();
+  form.append("project", $("r-project").value);
+  form.append("path", $("r-path").value);
+  form.append("file", fileInput.files[0]);
+  const res = await fetch("/api/revision", { method: "POST", body: form });
+  const data = await res.json();
+  if (res.ok) {
+    box.className = "ok";
+    box.textContent =
+      `换版成功：${data.project}/${data.path}\n` +
+      `原 inode ${data.old_inode[1]} → 新 inode ${data.new_inode[1]}，本次更新硬链接 ${data.updated_links} 个` +
+      (data.scope_changed_at_commit ? "（提交时归属有变化，已按实际归属更新）" : "") +
+      `\n已更新路径：\n${data.updated_paths.map((p) => "  - " + p).join("\n")}\n` +
+      `用量 ${fmt(data.usage_before)} → ${fmt(data.usage_after)}（增量 ${fmt(data.delta_bytes)}），其他项目的链接仍指向原文件`;
+  } else {
+    box.className = "err";
+    const d = data.details || {};
+    const extra = d.quota_bytes != null
+      ? `\n配额 ${fmt(d.quota_bytes)}，当前 ${fmt(d.current_usage_bytes)}，换版后预计 ${fmt(d.projected_usage_bytes)}，已退回，原硬链接未改动`
+      : "\n已退回，原硬链接未改动";
+    box.textContent = `换版失败（${data.code}）：${data.message}${extra}`;
+  }
+  fileInput.value = "";
   load();
 });
 

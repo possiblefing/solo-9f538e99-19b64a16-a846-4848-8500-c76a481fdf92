@@ -94,6 +94,28 @@ def seed(root: str) -> dict:
         os.path.join(c_rel, "vendor-logo.bin"),
     )
 
+    # --- revision demo artefact ---------------------------------------------
+    # A small file whose inode is shared by all three projects (project-a even
+    # holds two links). Uploading a new revision from any project repoints
+    # only that project's links; the other projects keep the original inode.
+    write_file(
+        os.path.join(a_assets, "version.txt"),
+        1_024,
+        "version-v1",
+    )
+    hardlink(
+        os.path.join(a_assets, "version.txt"),
+        os.path.join(a_blue, "version-copy.txt"),
+    )
+    hardlink(
+        os.path.join(a_assets, "version.txt"),
+        os.path.join(b_assets, "version.txt"),
+    )
+    hardlink(
+        os.path.join(a_assets, "version.txt"),
+        os.path.join(c_rel, "version.txt"),
+    )
+
     quota_path = os.path.join(root, "config", "quotas.json")
     if not os.path.lexists(quota_path):
         with open(quota_path, "w", encoding="utf-8") as fh:
